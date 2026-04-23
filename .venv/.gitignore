@@ -1,0 +1,8 @@
+# Ignore all photo folders
+classified*/
+photos/
+# Ignore specific image types
+*.jpg
+*.png
+# Ignore python cache
+__pycache__/
