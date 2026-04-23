@@ -18,10 +18,6 @@ EXPECTED_PIP_AREA = 154   # px²  – 11×14 single pip
 PIP_RADIUS_EST    = 6     # px   – estimated pip radius after resize
 
 # ── KEY CONSTANT FOR THE PEANUT FIX ────────────────────────────────────────
-# The distance transform peaks at the centre of each pip (~PIP_RADIUS_EST).
-# At the saddle point between two TOUCHING pips it drops to roughly 2-3 px.
-# Setting the threshold above that saddle (≈ 0.40 × radius) separates them
-# into two distinct connected components → each component = one pip.
 DIST_THRESH_ABS   = PIP_RADIUS_EST * 0.40   # ≈ 2.4 px  (tweak if needed)
 # ────────────────────────────────────────────────────────────────────────────
 
@@ -29,18 +25,6 @@ DIST_THRESH_ABS   = PIP_RADIUS_EST * 0.40   # ≈ 2.4 px  (tweak if needed)
 def count_pips_via_distance_transform(pip_mask):
     """
     Robustly counts pips even when two are touching ("peanut" shape).
-
-    Algorithm
-    ---------
-    1. Distance transform: every foreground pixel gets its distance to the
-       nearest background pixel.  A circular pip of radius R produces a
-       "hill" whose peak equals R.
-    2. Threshold at DIST_THRESH_ABS: keeps only the "deep interior" of each
-       pip.  When two pips touch, the saddle between them falls BELOW this
-       threshold, so the two hills become two separate connected components.
-    3. Count connected components  →  pip count.
-
-    Returns (count : int, centers : list of (x, y))
     """
     dist = cv2.distanceTransform(pip_mask, cv2.DIST_L2, 5)
 
@@ -79,21 +63,18 @@ def analyze_and_save_dice(image_path, output_path):
     )
 
     valid_contours = []
-    total_dice_area = 0
+    num_dice = 0 # Track total dice count safely
     dice_mask = np.zeros_like(gray)
 
     for cnt in dice_contours:
         area = cv2.contourArea(cnt)
         if area > MIN_DIE_AREA:
             valid_contours.append(cnt)
-            total_dice_area += area
             cv2.drawContours(dice_mask, [cnt], -1, 255, -1)
             
-
-    num_dice = (
-        max(1, round(total_dice_area / EXPECTED_DIE_AREA))
-        if total_dice_area > 0 else 0
-    )
+            # --- THE FIX: Calculate dice count PER BLOB ---
+            dice_in_this_blob = max(1, round(area / EXPECTED_DIE_AREA))
+            num_dice += dice_in_this_blob
 
     # ── 3. Pip mask ────────────────────────────────────────────────────────
     blurred_pips = cv2.GaussianBlur(gray, (5, 5), 0)
@@ -107,12 +88,9 @@ def analyze_and_save_dice(image_path, output_path):
     # Restrict to dice area only
     pip_mask = cv2.bitwise_and(dark_regions, dark_regions, mask=dice_mask)
 
-    # Morphological opening: removes thin lines / small noise while keeping
-    # circular pip blobs intact
     open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     pip_mask = cv2.morphologyEx(pip_mask, cv2.MORPH_OPEN, open_kernel)
 
-    # Optional: close tiny gaps inside pips (helps with hollow pip centres)
     close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     pip_mask = cv2.morphologyEx(pip_mask, cv2.MORPH_CLOSE, close_kernel)
 
@@ -120,7 +98,6 @@ def analyze_and_save_dice(image_path, output_path):
     total_pips, pip_centers = count_pips_via_distance_transform(pip_mask)
 
     # ── 5. Per-die values ─────────────────────────────────────────────────
-    # Build a label map: pixel value = die index (1-based)
     die_label_map = np.zeros((h, w), dtype=np.int32)
     for idx, cnt in enumerate(valid_contours, start=1):
         cv2.drawContours(die_label_map, [cnt], -1, idx, -1)
@@ -133,11 +110,9 @@ def analyze_and_save_dice(image_path, output_path):
                 die_pips[die_id] = die_pips.get(die_id, 0) + 1
 
     # ── 6. Draw results ───────────────────────────────────────────────────
-    # Pip circles
     for (cx, cy) in pip_centers:
         cv2.circle(img, (cx, cy), int(PIP_RADIUS_EST * 1.3), (0, 0, 255), 2)
 
-    # Die outlines + value labels
     for idx, cnt in enumerate(valid_contours, start=1):
         cv2.drawContours(img, [cnt], -1, (0, 255, 0), 2)
         x, y, bw, bh = cv2.boundingRect(cnt)
@@ -150,7 +125,7 @@ def analyze_and_save_dice(image_path, output_path):
 
     cv2.imwrite(output_path, img)
     print(
-        f"{os.path.basename(image_path):12s} → "
+        f"{os.path.basename(image_path):12s} -> "
         f"Dice: {num_dice}, Total pips: {total_pips}, "
         f"Per-die: {die_pips}"
     )
@@ -162,7 +137,7 @@ input_folder  = "photos"
 output_folder = "classified_5"
 
 os.makedirs(output_folder, exist_ok=True)
-print("Starting batch processing…")
+print("Starting batch processing...")
 
 for i in range(1, 101):
     filename = f"{i}.jpg"
