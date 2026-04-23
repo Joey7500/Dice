@@ -1,9 +1,16 @@
-# Ignore all photo folders
-classified*/
+# uv / Python
+.venv/
+__pycache__/
+*.pyc
+
+# Data a fotky
 photos/
-# Ignore specific image types
+classified*/
+vsv_1304_1000/
 *.jpg
 *.png
-# Ignore python cache
-__pycache__/
-.venv/
+
+# Ostatní bordel
+.python-version
+.lock
+CACHEDIR.TAG
