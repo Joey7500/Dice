@@ -2,111 +2,172 @@ import cv2
 import numpy as np
 import os
 
+# ── TUNEABLE CONSTANTS ──────────────────────────────────────────────────────
+SCALE_PERCENT     = 25    # resize factor  (2592 → 648 px wide)
+
+MIN_DIE_AREA      = 1000  # px²  – blobs smaller than this are dust
+EXPECTED_DIE_AREA = 2500  # px²  – one die ≈ 50×50 px after resize
+
+ADAPTIVE_BLOCK    = 27    # adaptive-threshold neighbourhood size
+ADAPTIVE_C        = 15    # adaptive-threshold constant
+
+MIN_PIP_BLOB_AREA = 40    # px²  – ignore tiny speckle noise
+MAX_PIP_BLOB_AREA = 800   # px²  – ignore large shadows
+
+EXPECTED_PIP_AREA = 154   # px²  – 11×14 single pip
+PIP_RADIUS_EST    = 6     # px   – estimated pip radius after resize
+
+# ── KEY CONSTANT FOR THE PEANUT FIX ────────────────────────────────────────
+# The distance transform peaks at the centre of each pip (~PIP_RADIUS_EST).
+# At the saddle point between two TOUCHING pips it drops to roughly 2-3 px.
+# Setting the threshold above that saddle (≈ 0.40 × radius) separates them
+# into two distinct connected components → each component = one pip.
+DIST_THRESH_ABS   = PIP_RADIUS_EST * 0.40   # ≈ 2.4 px  (tweak if needed)
+# ────────────────────────────────────────────────────────────────────────────
+
+
+def count_pips_via_distance_transform(pip_mask):
+    """
+    Robustly counts pips even when two are touching ("peanut" shape).
+
+    Algorithm
+    ---------
+    1. Distance transform: every foreground pixel gets its distance to the
+       nearest background pixel.  A circular pip of radius R produces a
+       "hill" whose peak equals R.
+    2. Threshold at DIST_THRESH_ABS: keeps only the "deep interior" of each
+       pip.  When two pips touch, the saddle between them falls BELOW this
+       threshold, so the two hills become two separate connected components.
+    3. Count connected components  →  pip count.
+
+    Returns (count : int, centers : list of (x, y))
+    """
+    dist = cv2.distanceTransform(pip_mask, cv2.DIST_L2, 5)
+
+    _, sure_fg = cv2.threshold(dist, DIST_THRESH_ABS, 255, cv2.THRESH_BINARY)
+    sure_fg = np.uint8(sure_fg)
+
+    num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(sure_fg, connectivity=8)
+
+    centers = []
+    for i in range(1, num_labels):           # label 0 = background
+        if stats[i, cv2.CC_STAT_AREA] >= 2:  # skip single-pixel noise
+            centers.append((int(centroids[i][0]), int(centroids[i][1])))
+
+    return len(centers), centers
+
+
 def analyze_and_save_dice(image_path, output_path):
     img = cv2.imread(image_path)
     if img is None:
-        print(f"Skipping: Could not load image at {image_path}")
-        return
-    
-    # --- 1. Resize (210x210 dice become ~52x52) ---
-    scale_percent = 25 
-    width = int(img.shape[1] * scale_percent / 100)
-    height = int(img.shape[0] * scale_percent / 100)
-    dim = (width, height)
-    img = cv2.resize(img, dim, interpolation=cv2.INTER_AREA)
+        print(f"Skipping: could not load {image_path}")
+        return None
 
+    # ── 1. Resize ──────────────────────────────────────────────────────────
+    w = int(img.shape[1] * SCALE_PERCENT / 100)
+    h = int(img.shape[0] * SCALE_PERCENT / 100)
+    img  = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
-    # --- 2. Detect the Dice Bodies (Otsu's Method) ---
+    # ── 2. Dice body detection (Otsu) ──────────────────────────────────────
     blurred_dice = cv2.GaussianBlur(gray, (7, 7), 0)
-    
-    # Otsu's method automatically calculates the perfect threshold for the lighting
-    _, dice_thresh = cv2.threshold(blurred_dice, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    dice_contours, _ = cv2.findContours(dice_thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-    valid_dice_contours = []
-    total_dice_area = 0
-    dice_mask = np.zeros_like(gray)
-    
-    for cnt in dice_contours:
-        area = cv2.contourArea(cnt)
-        # Safely ignore dust. A 52x52 die is ~2700 area, so 1000 is a safe minimum.
-        if area > 1000: 
-            valid_dice_contours.append(cnt)
-            total_dice_area += area
-            # Draw this valid contour onto our mask
-            cv2.drawContours(dice_mask, [cnt], -1, 255, -1)
-
-    # NEW: Calculate number of dice by dividing total area by the expected area of one die
-    # This perfectly solves the "touching dice" problem!
-    EXPECTED_SINGLE_DIE_AREA = 2500 
-    if total_dice_area > 0:
-        num_dice = max(1, round(total_dice_area / EXPECTED_SINGLE_DIE_AREA))
-    else:
-        num_dice = 0
-
-    # --- 3. Detect the Pips (Adaptive Thresholding) ---
-    blurred_pips = cv2.GaussianBlur(gray, (5, 5), 0)
-    
-    # Adaptive thresholding ignores global shadows and finds local dark spots
-    # 27 is the neighborhood size (must be odd), 15 is the contrast sensitivity
-    dark_regions = cv2.adaptiveThreshold(
-        blurred_pips, 255, 
-        cv2.ADAPTIVE_THRESH_GAUSSIAN_C, 
-        cv2.THRESH_BINARY_INV, 
-        27, 15
+    _, dice_thresh = cv2.threshold(
+        blurred_dice, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+    )
+    dice_contours, _ = cv2.findContours(
+        dice_thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
     )
 
-    # Isolate pips so we don't accidentally count dark background noise
-    isolated_pips = cv2.bitwise_and(dark_regions, dark_regions, mask=dice_mask)
-    pip_contours, _ = cv2.findContours(isolated_pips, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    valid_contours = []
+    total_dice_area = 0
+    dice_mask = np.zeros_like(gray)
 
-    valid_pips = 0
-    for cnt in pip_contours:
+    for cnt in dice_contours:
         area = cv2.contourArea(cnt)
-        
-        # Pips on a 52x52 die will be roughly 10-15 pixels wide (Area: ~75 to ~175)
-        if 20 < area < 400: 
-            perimeter = cv2.arcLength(cnt, True)
-            if perimeter == 0: continue
-                
-            circularity = 4 * np.pi * (area / (perimeter * perimeter))
+        if area > MIN_DIE_AREA:
+            valid_contours.append(cnt)
+            total_dice_area += area
+            cv2.drawContours(dice_mask, [cnt], -1, 255, -1)
             
-            # Lowered slightly to 0.45 because pixels blur into slight squares at this resolution
-            if circularity > 0.45: 
-                valid_pips += 1
-                (x, y), radius = cv2.minEnclosingCircle(cnt)
-                cv2.circle(img, (int(x), int(y)), int(radius), (0, 0, 255), 2)
 
-    # Draw green outlines around the detected dice clusters
-    cv2.drawContours(img, valid_dice_contours, -1, (0, 255, 0), 2)
+    num_dice = (
+        max(1, round(total_dice_area / EXPECTED_DIE_AREA))
+        if total_dice_area > 0 else 0
+    )
 
-    # --- 4. Output Text ---
+    # ── 3. Pip mask ────────────────────────────────────────────────────────
+    blurred_pips = cv2.GaussianBlur(gray, (5, 5), 0)
+    dark_regions = cv2.adaptiveThreshold(
+        blurred_pips, 255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY_INV,
+        ADAPTIVE_BLOCK, ADAPTIVE_C
+    )
+
+    # Restrict to dice area only
+    pip_mask = cv2.bitwise_and(dark_regions, dark_regions, mask=dice_mask)
+
+    # Morphological opening: removes thin lines / small noise while keeping
+    # circular pip blobs intact
+    open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    pip_mask = cv2.morphologyEx(pip_mask, cv2.MORPH_OPEN, open_kernel)
+
+    # Optional: close tiny gaps inside pips (helps with hollow pip centres)
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    pip_mask = cv2.morphologyEx(pip_mask, cv2.MORPH_CLOSE, close_kernel)
+
+    # ── 4. Count pips with distance transform ─────────────────────────────
+    total_pips, pip_centers = count_pips_via_distance_transform(pip_mask)
+
+    # ── 5. Per-die values ─────────────────────────────────────────────────
+    # Build a label map: pixel value = die index (1-based)
+    die_label_map = np.zeros((h, w), dtype=np.int32)
+    for idx, cnt in enumerate(valid_contours, start=1):
+        cv2.drawContours(die_label_map, [cnt], -1, idx, -1)
+
+    die_pips: dict[int, int] = {}
+    for (cx, cy) in pip_centers:
+        if 0 <= cy < h and 0 <= cx < w:
+            die_id = die_label_map[cy, cx]
+            if die_id > 0:
+                die_pips[die_id] = die_pips.get(die_id, 0) + 1
+
+    # ── 6. Draw results ───────────────────────────────────────────────────
+    # Pip circles
+    for (cx, cy) in pip_centers:
+        cv2.circle(img, (cx, cy), int(PIP_RADIUS_EST * 1.3), (0, 0, 255), 2)
+
+    # Die outlines + value labels
+    for idx, cnt in enumerate(valid_contours, start=1):
+        cv2.drawContours(img, [cnt], -1, (0, 255, 0), 2)
+        x, y, bw, bh = cv2.boundingRect(cnt)
+
     font = cv2.FONT_HERSHEY_SIMPLEX
-    cv2.putText(img, f"Total Points: {valid_pips}", (15, height - 20), font, 0.8, (0, 255, 255), 2)
-    cv2.putText(img, f"Number of Dice: {num_dice}", (15, height - 50), font, 0.8, (0, 255, 255), 2)
+    cv2.putText(img, f"Total Points: {total_pips}", (15, h - 20),
+                font, 0.8, (0, 255, 255), 2)
+    cv2.putText(img, f"Number of Dice: {num_dice}", (15, h - 50),
+                font, 0.8, (0, 255, 255), 2)
 
     cv2.imwrite(output_path, img)
-    print(f"Processed: {image_path} -> Dice: {num_dice}, Pips: {valid_pips}")
+    print(
+        f"{os.path.basename(image_path):12s} → "
+        f"Dice: {num_dice}, Total pips: {total_pips}, "
+        f"Per-die: {die_pips}"
+    )
+    return die_pips
 
 
-# ==========================================
-# BATCH PROCESSING
-# ==========================================
+# ── BATCH PROCESSING ────────────────────────────────────────────────────────
+input_folder  = "photos"
+output_folder = "classified_5"
 
-input_folder = "photos"
-output_folder = "classified"
-
-if not os.path.exists(output_folder):
-    os.makedirs(output_folder)
-
-print("Starting batch processing...")
+os.makedirs(output_folder, exist_ok=True)
+print("Starting batch processing…")
 
 for i in range(1, 101):
     filename = f"{i}.jpg"
-    in_path = os.path.join(input_folder, filename)
+    in_path  = os.path.join(input_folder, filename)
     out_path = os.path.join(output_folder, filename)
-    
     if os.path.exists(in_path):
         analyze_and_save_dice(in_path, out_path)
 
