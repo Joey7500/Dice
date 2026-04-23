@@ -2,7 +2,7 @@ import project
 import os
 # ── BATCH PROCESSING ────────────────────────────────────────────────────────
 input_folder  = "photos"
-output_folder = "classified_5"
+output_folder = "classified"
 
 os.makedirs(output_folder, exist_ok=True)
 print("Starting batch processing...")
