@@ -18,14 +18,11 @@ EXPECTED_PIP_AREA = 154   # px²  – 11×14 single pip
 PIP_RADIUS_EST    = 6     # px   – estimated pip radius after resize
 
 # ── KEY CONSTANT FOR THE PEANUT FIX ────────────────────────────────────────
-DIST_THRESH_ABS   = PIP_RADIUS_EST * 0.40   # ≈ 2.4 px  (tweak if needed)
+# INCREASED from 0.40 to 0.60 to aggressively slice touching pips apart!
+DIST_THRESH_ABS   = PIP_RADIUS_EST * 0.60  
 # ────────────────────────────────────────────────────────────────────────────
 
-
 def count_pips_via_distance_transform(pip_mask):
-    """
-    Robustly counts pips even when two are touching ("peanut" shape).
-    """
     dist = cv2.distanceTransform(pip_mask, cv2.DIST_L2, 5)
 
     _, sure_fg = cv2.threshold(dist, DIST_THRESH_ABS, 255, cv2.THRESH_BINARY)
@@ -34,12 +31,11 @@ def count_pips_via_distance_transform(pip_mask):
     num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(sure_fg, connectivity=8)
 
     centers = []
-    for i in range(1, num_labels):           # label 0 = background
-        if stats[i, cv2.CC_STAT_AREA] >= 2:  # skip single-pixel noise
+    for i in range(1, num_labels):           
+        if stats[i, cv2.CC_STAT_AREA] >= 2:  
             centers.append((int(centroids[i][0]), int(centroids[i][1])))
 
     return len(centers), centers
-
 
 def analyze_and_save_dice(image_path, output_path):
     img = cv2.imread(image_path)
@@ -63,7 +59,7 @@ def analyze_and_save_dice(image_path, output_path):
     )
 
     valid_contours = []
-    num_dice = 0 # Track total dice count safely
+    num_dice = 0 
     dice_mask = np.zeros_like(gray)
 
     for cnt in dice_contours:
@@ -72,7 +68,6 @@ def analyze_and_save_dice(image_path, output_path):
             valid_contours.append(cnt)
             cv2.drawContours(dice_mask, [cnt], -1, 255, -1)
             
-            # --- THE FIX: Calculate dice count PER BLOB ---
             dice_in_this_blob = max(1, round(area / EXPECTED_DIE_AREA))
             num_dice += dice_in_this_blob
 
@@ -91,7 +86,8 @@ def analyze_and_save_dice(image_path, output_path):
     open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     pip_mask = cv2.morphologyEx(pip_mask, cv2.MORPH_OPEN, open_kernel)
 
-    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    # DECREASED kernel from 5x5 to 3x3 so we don't accidentally weld pips together!
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     pip_mask = cv2.morphologyEx(pip_mask, cv2.MORPH_CLOSE, close_kernel)
 
     # ── 4. Count pips with distance transform ─────────────────────────────
@@ -131,10 +127,9 @@ def analyze_and_save_dice(image_path, output_path):
     )
     return die_pips
 
-
 # ── BATCH PROCESSING ────────────────────────────────────────────────────────
 input_folder  = "photos"
-output_folder = "classified_5"
+output_folder = "classified_6"
 
 os.makedirs(output_folder, exist_ok=True)
 print("Starting batch processing...")
