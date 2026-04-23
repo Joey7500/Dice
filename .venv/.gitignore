@@ -6,3 +6,4 @@ photos/
 *.png
 # Ignore python cache
 __pycache__/
+.venv/
